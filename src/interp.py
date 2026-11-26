@@ -177,9 +177,10 @@ class Context(object):
     · ``now``      : datetime 实例或返回 datetime 的可调用对象 (便于测试固定时间)。
     """
 
-    __slots__ = ("vars", "args", "getenv", "now_source")
+    __slots__ = ("vars", "args", "getenv", "now_source", "undefined")
 
-    def __init__(self, variables=None, args=None, getenv=None, now=None):
+    def __init__(self, variables=None, args=None, getenv=None, now=None,
+                 undefined="empty"):
         if isinstance(variables, dict):
             self.vars = variables                 # 引用: 运行时读到最新变量
         else:
@@ -187,6 +188,10 @@ class Context(object):
         self.args = args if isinstance(args, dict) else dict(args or {})
         self.getenv = getenv or os.environ.get
         self.now_source = now
+        # P0/F7: 未定义变量的语义。
+        #   "empty"（默认，兼容既有单测）→ 替换为空串；
+        #   "keep"                     → 原样保留占位符 + warning，避免静默改写。
+        self.undefined = undefined if undefined in ("empty", "keep") else "empty"
 
     # ── 统一接口 ──
     def get_var(self, name, default=None):
@@ -364,6 +369,17 @@ def _render_date(fmt, now):
 # 占位符展开
 # ═══════════════════════════════════════════════════════════════════════
 
+def _undefined(ctx, name, raw, max_len):
+    """未定义变量的统一出口：keep → None（字面保留）；empty → ""。"""
+    if getattr(ctx, "undefined", "empty") == "keep":
+        _warn("变量 '{}' 未定义 → 保留字面量 (原文 {})".format(
+            name, log_preview(raw, max_len)))
+        return None
+    _warn("变量 '{}' 未定义 → 空串 (原文 {})".format(
+        name, log_preview(raw, max_len)))
+    return ""
+
+
 def _expand(content, ctx, max_len):
     """展开 ``{...}`` 内部文本 → str; 返回 None 表示"原样保留"。"""
     kind, sep, rest = content.partition(":")
@@ -377,9 +393,7 @@ def _expand(content, ctx, max_len):
             return None                          # {var:} → 字面保留
         value = _ctx_var(ctx, name)
         if value is None:
-            _warn("变量 '{}' 未定义 → 空串 (原文 {})".format(
-                name, log_preview(content, max_len)))
-            return ""
+            return _undefined(ctx, name, content, max_len)
         return _to_text(value)
 
     if kind == "env":
@@ -432,10 +446,8 @@ def _expand_dollar(expr, ctx, max_len):
         value = _ctx_var(ctx, name)
         if value is not None:
             return _to_text(value)
-        # 未定义变量: 文本场景下按空串处理 (条件/数学运算的 0 语义见 engine)
-        _warn("变量 '{}' 未定义 → 空串 (原文 ${{{}}})".format(
-            name, log_preview(name, max_len)))
-        return ""
+        # 未定义变量: keep → 字面保留（数据安全）；empty → 空串（旧行为）
+        return _undefined(ctx, name, "${%s}" % name, max_len)
     try:
         import safe_eval
     except Exception:

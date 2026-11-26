@@ -176,6 +176,10 @@ _config_schema = [
     # 脚本，文档公告一个版本周期后移除）；False（默认）= 与 Python 命令统一走
     # py_sandbox 沙箱内核（AST 预检 / 超时 / 审计 / AcrpaAPI / print 转发）。
     ("legacy_code_command", False,     bool),
+    # P0/F7: `输入` / `写入` / `模拟打字` 是否参与 ${} 插值。
+    # 默认 False = 与 README 一致（文本载荷原样输入，避免密码/JSON 被改写）；
+    # 旧脚本依赖插值的，打开此项即可恢复旧行为。
+    ("interp_text_commands", False,    bool),
     ("ui_scale", 1.0, float),   # 界面缩放 0.8-1.5
     # Tk 缩放策略: False(默认)=auto, 1pt = 1/72 英寸, 由 Tk 随系统 DPI 换算;
     # True = `tk scaling=1.0` + 命名字体改用负像素字号 (视觉等价, 但绕开 Tk 的
@@ -639,71 +643,256 @@ def backup_task_library():
         pass
 
 
+# ── P0/F6: 配置加载/保存的可诊断性与类型安全 ──────────────────────
+# 旧实现有两个硬伤：
+#   1) save_config 用 open(..., "w") 直接截断写，进程中断会留下半个 JSON；
+#      且整段 try/except: pass，保存失败用户完全无感。
+#   2) load_config 不校验根节点与值类型：config.json 是合法 JSON 数组时
+#      启动即 AttributeError；"retry_max": "abc" 会让执行引擎 range() 抛错。
+_CONFIG_LOAD_ERRORS = []
+_CONFIG_SAVE_ERROR = ""
+
+
+def config_load_errors():
+    """最近一次 load_config 发现的问题 [(key, message)]（空列表 = 全部正常）。"""
+    return list(_CONFIG_LOAD_ERRORS)
+
+
+def config_save_error():
+    """最近一次 save_config 的失败原因（空串 = 成功）。"""
+    return _CONFIG_SAVE_ERROR
+
+
+def _read_config_json(path):
+    """读取 config.json：优先 UTF-8，失败回退系统编码（兼容旧版 ANSI 文件）。"""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except UnicodeDecodeError:
+        with open(path, "r") as f:
+            return json.load(f)
+
+
+def _copy_default(default):
+    """default 是可变对象时返回副本，避免多处共享同一个 list。"""
+    if isinstance(default, list):
+        return list(default)
+    return default
+
+
+def _coerce_bool(value, default):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on", "是", "开"):
+            return True
+        if text in ("0", "false", "no", "off", "否", "关"):
+            return False
+    return default
+
+
+def _coerce_int(value, default):
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else default
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            try:
+                number = float(value.strip())
+            except (ValueError, OverflowError):
+                return default
+            return int(number) if number.is_integer() else default
+    return default
+
+
+def _coerce_float(value, default):
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)):
+        try:
+            return float(value)
+        except (TypeError, ValueError, OverflowError):
+            return default
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except (TypeError, ValueError, OverflowError):
+            return default
+    return default
+
+
+def _coerce_str(value, default):
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    if isinstance(value, (bool, int, float)):
+        return str(value)
+    return default
+
+
+def _coerce_list(value, default):
+    if isinstance(value, list):
+        return value
+    if isinstance(value, tuple):
+        return list(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return _copy_default(default)
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return _copy_default(default)
+        if isinstance(parsed, list):
+            return parsed
+    return _copy_default(default)
+
+
+def _coerce_config_value(key, value, default, typ):
+    """按 schema 类型归一单个配置值 → (值, 问题描述|None)。"""
+    if typ is bool:
+        coerced = _coerce_bool(value, default)
+    elif typ is int:
+        coerced = _coerce_int(value, default)
+    elif typ is float:
+        coerced = _coerce_float(value, default)
+    elif typ is list:
+        coerced = _coerce_list(value, default)
+    else:
+        coerced = _coerce_str(value, default)
+    if isinstance(value, typ) and not (typ is int and isinstance(value, bool)):
+        return coerced, None
+    if value == default:
+        return coerced, None
+    return coerced, "值 {!r} 不是 {}，已回落为 {!r}".format(
+        value, getattr(typ, "__name__", str(typ)), coerced)
+
+
 def load_config():
     """Load configuration from CONFIG_PATH, falling back to schema defaults.
 
-    API Key 优先从 Windows 凭据库读取；旧版 config.json 中的明文 key
-    首次加载时自动迁移到凭据库。
+    P0/F6: 逐键按 schema 类型解码；非法值回落默认并记录到
+    :func:`config_load_errors`，不再让脏配置把启动/执行引擎弄崩。
     """
-    c = {}
+    global _CONFIG_LOAD_ERRORS
+    errors = []
+    data = {}
     try:
         if os.path.exists(CONFIG_PATH):
-            with open(CONFIG_PATH, "r") as f:
-                c = json.load(f)
-    except Exception: pass
-    for key, default, _ in _config_schema:
-        globals()[key.upper()] = c.get(key, default)
+            raw = _read_config_json(CONFIG_PATH)
+            if isinstance(raw, dict):
+                data = raw
+            else:
+                errors.append(("config", "根节点必须是 JSON 对象，已回落默认值"))
+    except Exception as e:
+        errors.append(("config", "读取失败，已回落默认值: {}".format(e)))
+
+    for key, default, typ in _config_schema:
+        if key in data:
+            value, problem = _coerce_config_value(key, data.get(key), default, typ)
+            if problem:
+                errors.append((key, problem))
+        else:
+            value = _copy_default(default)
+        globals()[key.upper()] = value
+
     # API Key 安全迁移: 凭据库优先，旧明文回退并迁移
-    if "api_key" in c and c.get("api_key"):
-        _cred_write(c["api_key"])
+    legacy_key = data.get("api_key") if isinstance(data.get("api_key"), str) else ""
+    if legacy_key:
+        _cred_write(legacy_key)
     globals()["API_KEY"] = _cred_read() or ""
-    if "api_key" in c and c.get("api_key"):
+    if legacy_key:
         _save_config_plain("api_key", "")  # 迁移后立即清空明文
     # 启动时清理超量任务库备份 (L0-⑤)
     prune_task_backups()
+    _CONFIG_LOAD_ERRORS = errors
+    if errors:
+        try:
+            from core.log import log1
+            for key, message in errors:
+                log1("配置项 {} 已回退默认值: {}".format(key, message), "warning")
+        except Exception:
+            pass
+    return errors
 
 
 def save_config():
     """Persist current config to CONFIG_PATH and notify listeners.
 
+    P0/F6: 同目录临时文件 + os.replace 原子替换；失败返回 False 并保留
+    :func:`config_save_error` 供 UI 提示，绝不静默丢弃配置。
     API Key 不写入 config.json（明文风险），改存 Windows 凭据库。
     写盘前先备份旧任务库 (L0-⑤)，备份失败不影响保存。
     """
+    global _CONFIG_SAVE_ERROR
+    data = {key: globals()[key.upper()] for key, _, _ in _config_schema}
+    api_key = data.pop("api_key", "")
+    data["api_key"] = ""
+    backup_task_library()
+
+    def _writer(tmp):
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+
     try:
-        data = {key: globals()[key.upper()] for key, _, _ in _config_schema}
-        api_key = data.pop("api_key", "")
-        data["api_key"] = ""
-        backup_task_library()
-        with open(CONFIG_PATH, "w") as f:
-            json.dump(data, f, indent=2)
-        if api_key:
-            _cred_write(api_key)
-        else:
-            _cred_delete()
-        # 通知所有变更监听器
-        for callback, keys in _change_listeners:
-            try:
-                if keys is None:
-                    callback(data, None)
-                else:
-                    changed = {k: data.get(k) for k in keys}
-                    callback(data, changed)
-            except Exception:
-                pass
-    except Exception:
-        pass
+        from core.fs import atomic_save
+        atomic_save(CONFIG_PATH, _writer, backup=False)
+    except Exception as e:
+        _CONFIG_SAVE_ERROR = str(e)
+        try:
+            from core.log import log1
+            log1("配置保存失败（原文件保持不变）: {}".format(e), "error")
+        except Exception:
+            pass
+        return False
+
+    # 空 api_key 不再主动删除凭据：凭据读取瞬时失败不应清掉用户已有密钥。
+    # 需要清除时由设置界面显式调用 _cred_delete()。
+    if api_key:
+        _cred_write(api_key)
+
+    # 通知所有变更监听器（仅在落盘成功后）
+    for callback, keys in list(_change_listeners):
+        try:
+            if keys is None:
+                callback(data, None)
+            else:
+                changed = {k: data.get(k) for k in keys}
+                callback(data, changed)
+        except Exception:
+            pass
+    _CONFIG_SAVE_ERROR = ""
+    return True
 
 
 def _save_config_plain(key, value):
-    """仅更新 config.json 中单个键（不触发监听器，用于密钥迁移后清空明文）。"""
+    """仅更新 config.json 中单个键（不触发监听器，用于密钥迁移后清空明文）。
+
+    P0/F6: 同样走原子写，避免单键更新把整个配置文件写坏。
+    """
     try:
         c = {}
         if os.path.exists(CONFIG_PATH):
-            with open(CONFIG_PATH, "r") as f:
-                c = json.load(f)
+            raw = _read_config_json(CONFIG_PATH)
+            if isinstance(raw, dict):
+                c = raw
         c[key] = value
-        with open(CONFIG_PATH, "w") as f:
-            json.dump(c, f, indent=2, ensure_ascii=False)
+
+        def _writer(tmp):
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(c, f, indent=2, ensure_ascii=False)
+
+        from core.fs import atomic_save
+        atomic_save(CONFIG_PATH, _writer, backup=False)
     except Exception:
         pass
 

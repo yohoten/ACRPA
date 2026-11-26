@@ -41,6 +41,7 @@ xlrd 实现 —— ``tools/_test_python_sandbox.py`` 的 ``o1`` 断言要求
 """
 import os
 import json
+import math
 import uuid
 
 # ── 常量 ──────────────────────────────────────────────────────────────
@@ -115,10 +116,21 @@ def _read_policy_sheet(wb):
 def _norm_arg(value):
     """把单个参数值归一为 9 参数约定下的字符串。
 
-    ``None`` → ``""``；字面量 ``"None"`` → ``""``；其余 → ``str(value)``。
+    ``None`` → ``""``；字面量 ``"None"`` → ``""``；其余 → 字符串。
+
+    P0/F1: Excel 数值单元格读出来是 float（``500`` → ``500.0``）。旧实现直接
+    ``str(value)``，下游 ``int("500.0")`` 会抛 ``ValueError``、``isinstance(..., int)``
+    会静默回退默认值。这里把**整数值的 float** 归一为 ``"500"``；真正的小数
+    （``0.96``）保持 ``"0.96"``。文本参数不受影响。
     """
     if value is None:
         return ""
+    if isinstance(value, float):
+        try:
+            if math.isfinite(value) and value.is_integer() and abs(value) < 1e15:
+                return str(int(value))
+        except (OverflowError, ValueError):
+            pass
     s = value if isinstance(value, str) else str(value)
     if s == "None":
         return ""

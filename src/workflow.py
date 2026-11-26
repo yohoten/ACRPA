@@ -764,7 +764,8 @@ class WorkflowEngine:
             for k, v in self._variables.items():
                 eng.variables[k] = v
             # 执行脚本
-            eng.execute_script(rows, script_dir)
+            # P0/F4: 工作流刚注入的变量不能被 execute_script 的顶层 reset 清空
+            eng.execute_script(rows, script_dir, reset_vars=False)
             if getattr(eng, '_script_failed', False):
                 raise WorkflowError("脚本执行失败: {}".format(os.path.basename(script_path)))
             # 回写变量

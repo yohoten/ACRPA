@@ -17,6 +17,8 @@ import threading
 import state
 from core.util import _safe_get
 from core.log import log1
+from argvalues import to_int, to_float, to_bool, coerce_scalar
+from loop_spec import parse_loop_spec, resolve_count, CONDITIONAL_LOOP_LIMIT, COUNT
 import commands
 import capabilities
 import failure_policy
@@ -629,14 +631,25 @@ class ExecutionEngine:
         if threading.current_thread() is threading.main_thread():
             self._variables_main = value
 
-    def execute_script(self, rows, script_dir, _nested=False):
+    def execute_script(self, rows, script_dir, _nested=False, base_row=0,
+                       total_rows=None, reset_vars=None):
         """
         Execute a complete script with support for conditions and loops.
         This is the main entry point for script execution.
+
+        P0/F3: ``base_row`` 是本段 ``rows`` 在**整个脚本**中的 0 基起始下标。
+        块处理器不再把切片当成新脚本 —— 切片执行时传 ``base_row=块体起始``，
+        因此 ``exec_state["row"]`` / 断点 / 失败现场 / 失败策略跳转始终是绝对行号。
+
+        P0/F4: ``reset_vars`` 控制是否在开始前清空变量。默认沿用旧语义
+        （非嵌套运行清空）；工作流注入变量后调用时必须传 ``False``。
         """
-        if not _nested:
+        if reset_vars is None:
+            reset_vars = not _nested
+        if reset_vars:
             # Clear variables from previous run to prevent cross-run pollution
             self.variables.clear()
+        if not _nested:
             self._script_failed = False
             # P2 失败策略: 跳转计数按「每次运行」重置, 避免跨 run 累积误判环
             self._jump_counts = {}
@@ -645,9 +658,10 @@ class ExecutionEngine:
             # execute_script，故钩子在工作流场景不会触发（本期设计如此）。
             _run_script_hooks("before", rows, script_dir)
         i = 0
-        total_rows = len(rows)
-        
-        while i < total_rows:
+        local_total = len(rows)
+        abs_total = int(total_rows) if total_rows is not None else (base_row + local_total)
+
+        while i < local_total:
             if state.quit2:
                 break
             
@@ -662,15 +676,15 @@ class ExecutionEngine:
             cmd_type = row.cmd_type if hasattr(row, 'cmd_type') else str(row[0].value) if row[0].value is not None else ""
             
             # Update highlight row for debugger and progress tracking
-            state.highlight_row = i + 1  # 1-based indexing
-            state.exec_state["row"] = i + 1
+            state.highlight_row = base_row + i + 1  # 1-based, absolute in script
+            state.exec_state["row"] = base_row + i + 1
             
             # P1 Enhancement: Check conditional breakpoints before execution
             # conditional_breakpoints use 1-based row_number (matching tree index in GUI)
-            if state.debug_mode and (i + 1) in self.conditional_breakpoints:
-                condition = self.conditional_breakpoints[i + 1]
+            if state.debug_mode and (base_row + i + 1) in self.conditional_breakpoints:
+                condition = self.conditional_breakpoints[base_row + i + 1]
                 if self._evaluate_condition(condition):
-                    log1("触发条件断点 - 行{}: {}".format(i + 1, condition), "info")
+                    log1("触发条件断点 - 行{}: {}".format(base_row + i + 1, condition), "info")
                     state.pause_event.clear()
                     while not state.quit2 and not state.pause_event.is_set():
                         time.sleep(0.1)
@@ -679,8 +693,8 @@ class ExecutionEngine:
 
             # Debugger enhancement: check run-to-cursor signal
             if hasattr(state, '_run_to_row') and state._run_to_row > 0:
-                if (i + 1) == state._run_to_row:
-                    log1("运行到光标 - 第{}行".format(i + 1), "info")
+                if (base_row + i + 1) == state._run_to_row:
+                    log1("运行到光标 - 第{}行".format(base_row + i + 1), "info")
                     state._run_to_row = 0
                     state.pause_event.clear()
                     while not state.quit2 and not state.pause_event.is_set():
@@ -693,11 +707,12 @@ class ExecutionEngine:
                 # Evaluate condition and track in call stack
                 condition = row.args[0] if hasattr(row, 'args') and len(row.args) > 0 else ""
                 result = self._evaluate_condition(condition)
-                self.call_stack.push('if', i+1, condition=condition, result=result)
+                self.call_stack.push('if', base_row + i + 1, condition=condition, result=result)
                 
                 # Evaluate condition and skip to matching 否则 or 结束如果
                 try:
-                    i = self._handle_if(rows, i, script_dir)
+                    i = self._handle_if(rows, i, script_dir, base_row=base_row,
+                                        total_rows=abs_total)
                 except AbortSignal:
                     # 优雅停止：非失败，越过剩余脚本（不弹错、不置 _script_failed）。
                     self.call_stack.pop()
@@ -711,7 +726,7 @@ class ExecutionEngine:
             
             elif cmd_type == "否则":
                 # Skip to matching 结束如果 (should not reach here normally)
-                self.call_stack.push('else', i+1)
+                self.call_stack.push('else', base_row + i + 1)
                 i = self._find_endif(rows, i)
                 self.call_stack.pop()
                 continue
@@ -723,22 +738,31 @@ class ExecutionEngine:
             elif cmd_type == "循环开始":
                 # Execute loop body with call stack tracking
                 loop_param = row.args[0] if hasattr(row, 'args') and len(row.args) > 0 else ""
-                
-                # Determine loop iterations
-                try:
-                    max_iterations = int(loop_param)
+
+                # P0/F2: 固定次数与条件循环由唯一解析器判定；非法值显式失败。
+                spec = resolve_count(parse_loop_spec(loop_param), self.variables)
+                if spec.kind == COUNT:
+                    max_iterations = spec.count
                     is_conditional = False
-                except ValueError:
-                    max_iterations = 1000
+                elif spec.ok:
+                    max_iterations = CONDITIONAL_LOOP_LIMIT
                     is_conditional = True
-                
-                self.call_stack.push('loop', i+1,
+                else:
+                    log1("循环参数错误: {}".format(spec.error), "error")
+                    self._script_failed = True
+                    if getattr(state, 'STOP_ON_ERROR', True):
+                        break
+                    i += 1
+                    continue
+
+                self.call_stack.push('loop', base_row + i + 1,
                                    condition=loop_param,
                                    max_iterations=max_iterations,
                                    iteration=0)
-                
+
                 try:
-                    i = self._handle_loop(rows, i, script_dir)
+                    i = self._handle_loop(rows, i, script_dir, base_row=base_row,
+                                          total_rows=abs_total)
                 except AbortSignal:
                     self.call_stack.pop()
                     break
@@ -765,7 +789,7 @@ class ExecutionEngine:
                 
                 # Debugger enhancement: record execution timing
                 if state.debug_mode:
-                    row_num = i + 1
+                    row_num = base_row + i + 1
                     if not hasattr(state, '_exec_timings'):
                         state._exec_timings = {}
                     state._exec_timings[row_num] = {
@@ -786,27 +810,35 @@ class ExecutionEngine:
 
                 if not result.ok:
                     self._script_failed = True
-                    # ── 失败现场留存 (此处有绝对行号 i+1; best-effort, 不改语义) ──
+                    # ── 失败现场留存 (此处有绝对行号 base_row+i; best-effort, 不改语义) ──
                     try:
-                        self._save_failure_context(rows, i, row, result)
+                        self._save_failure_context(rows, i, row, result,
+                                                   base_row=base_row)
                     except Exception as _ctx_err:
                         log1("失败现场留存异常: {}".format(_ctx_err), "warning")
                     # ── P2 步骤级失败策略 (failure_policy) ──
                     # 行未设置策略 → 沿用全局 stop_on_error (旧行为逐字一致)。
+                    abs_index = base_row + i
                     action, target, note = failure_policy.should_stop_on_failure(
-                        row, i, total_rows,
+                        row, abs_index, abs_total,
                         getattr(state, 'STOP_ON_ERROR', True), self._jump_counts)
                     if note:
-                        log1("第 {} 行: {}".format(i + 1, note), "warning")
+                        log1("第 {} 行: {}".format(abs_index + 1, note), "warning")
                     if action == failure_policy.ACTION_STOP:
                         log1("脚本因命令失败停止: {}".format(result.message or result.code), "error")
                         break
                     if action == failure_policy.ACTION_JUMP:
+                        # policy 的 target 已是 0 基绝对下标；转成当前切片内下标
+                        rel_target = target - base_row
                         log1("第 {} 行失败 → 按策略跳转到第 {} 行".format(
-                            i + 1, target + 1), "warning")
-                        i = target
-                        continue
-                    log1("第 {} 行失败 → 按策略继续执行后续行".format(i + 1), "warning")
+                            abs_index + 1, target + 1), "warning")
+                        if 0 <= rel_target < local_total:
+                            i = rel_target
+                            continue
+                        # 跳转目标落在当前块之外：当前实现无法跨块跳转，显式停止
+                        log1("跳转目标在当前块之外，按停止处理", "warning")
+                        break
+                    log1("第 {} 行失败 → 按策略继续执行后续行".format(abs_index + 1), "warning")
                 i += 1
             
             # P1 Enhancement: Notify variable watchers and handle step-mode debugging
@@ -901,7 +933,7 @@ class ExecutionEngine:
         """Find the matching 结束如果 for current position"""
         return self._find_matching_block_end(rows, start_idx, "如果", "结束如果", "否则")
 
-    def _handle_if(self, rows, start_idx, script_dir):
+    def _handle_if(self, rows, start_idx, script_dir, base_row=0, total_rows=None):
         """
         Handle if-else-endif block.
         Returns the index after the entire if block.
@@ -941,69 +973,85 @@ class ExecutionEngine:
             log1("条件为真，执行IF块")
             if else_idx is not None:
                 # Execute from start+1 to else_idx
-                self.execute_script(rows[start_idx+1:else_idx], script_dir, _nested=True)
+                self.execute_script(rows[start_idx+1:else_idx], script_dir, _nested=True,
+                                    base_row=base_row + start_idx + 1,
+                                    total_rows=total_rows, reset_vars=False)
                 return endif_idx + 1
             else:
                 # No else, execute to endif
-                self.execute_script(rows[start_idx+1:endif_idx], script_dir, _nested=True)
+                self.execute_script(rows[start_idx+1:endif_idx], script_dir, _nested=True,
+                                    base_row=base_row + start_idx + 1,
+                                    total_rows=total_rows, reset_vars=False)
                 return endif_idx + 1
         else:
             # Condition is false
             if else_idx is not None:
                 # Execute else block
                 log1("条件为假，执行ELSE块")
-                self.execute_script(rows[else_idx+1:endif_idx], script_dir, _nested=True)
+                self.execute_script(rows[else_idx+1:endif_idx], script_dir, _nested=True,
+                                    base_row=base_row + else_idx + 1,
+                                    total_rows=total_rows, reset_vars=False)
             else:
                 log1("条件为假，跳过IF块")
             return endif_idx + 1
 
-    def _handle_loop(self, rows, start_idx, script_dir):
+    def _handle_loop(self, rows, start_idx, script_dir, base_row=0, total_rows=None):
         """
         Handle loop block.
         Supports: fixed count loops and conditional loops.
         Examples: "5" (loop 5 times), "${count} < 10" (loop while condition)
+
+        P0/F2: 参数由 :func:`loop_spec.parse_loop_spec` 唯一解析；固定次数不再
+        受旧的 1000 硬顶限制，条件循环保留安全上限并在命中时判失败。
         """
         loop_row = rows[start_idx]
         # ScriptData uses args[0] for parameter 1
         loop_param = loop_row.args[0] if hasattr(loop_row, 'args') and len(loop_row.args) > 0 else ""
-        
+
         # Find loop end
         loop_end_idx = self._find_matching_block_end(rows, start_idx, "循环开始", "循环结束")
-        
+
         if loop_end_idx >= len(rows):
             log1("错误：未找到匹配的'循环结束'", "error")
+            self._script_failed = True
             return start_idx + 1
-        
-        # Determine loop type and iterations
-        max_iterations = 1000  # Safety limit
+
+        # P0/F2: 唯一解析口径（"5.0" → 5 次；"abc" → 显式失败；
+        # "${times}" → 按变量值解析次数）
+        spec = resolve_count(parse_loop_spec(loop_param), self.variables)
+        if not spec.ok:
+            log1("循环参数错误: {}".format(spec.error), "error")
+            self._script_failed = True
+            return loop_end_idx + 1
+
         iteration_count = 0
-        
-        # Try to parse as number first
-        try:
-            max_iterations = int(loop_param)
+        if spec.kind == COUNT:
+            max_iterations = spec.count
             is_conditional = False
             log1("开始固定次数循环: {} 次".format(max_iterations))
-        except ValueError:
-            # It's a condition expression
+            if max_iterations == 0:
+                log1("循环次数为 0，跳过循环体")
+                return loop_end_idx + 1
+        else:
+            max_iterations = CONDITIONAL_LOOP_LIMIT
             is_conditional = True
-            log1("开始条件循环: {}".format(loop_param))
-        
+            log1("开始条件循环: {}（安全上限 {} 次）".format(
+                spec.expr, max_iterations))
+
         # Execute loop body
         loop_start = start_idx + 1
         loop_body = rows[loop_start:loop_end_idx]
-        
-        while iteration_count < 1000:  # Safety limit
+        body_base = base_row + loop_start
+        abs_total = int(total_rows) if total_rows is not None else (base_row + len(rows))
+
+        while iteration_count < max_iterations:
             if state.quit2:
                 break
-            
+
             # Check loop condition
             if is_conditional:
-                if not self._evaluate_condition(loop_param):
+                if not self._evaluate_condition(spec.expr):
                     log1("循环条件不满足，退出循环")
-                    break
-            else:
-                if iteration_count >= max_iterations:
-                    log1("达到最大循环次数，退出循环")
                     break
             
             # Execute loop body (支持嵌套 如果/循环开始 块命令)
@@ -1013,6 +1061,11 @@ class ExecutionEngine:
             j = 0
             while j < len(loop_body):
                 body_row = loop_body[j]
+                # P0/F3: 循环体是直接 execute() 的，不经 execute_script 的
+                # 行号赋值；在这里补绝对行号，否则高亮/失败定位会停在
+                # 内层「循环开始」行（嵌套块内整体错位）。
+                state.highlight_row = body_base + j + 1
+                state.exec_state["row"] = body_base + j + 1
                 cmd = body_row.cmd_type if hasattr(body_row, 'cmd_type') else str(body_row[0].value) if body_row[0].value is not None else ""
                 if cmd == "跳出循环":
                     should_break = True
@@ -1020,15 +1073,17 @@ class ExecutionEngine:
                     break
                 elif cmd == "如果":
                     # 整个 IF 块由 _handle_if 递归执行，跳转到块之后
-                    ret = self._handle_if(loop_body, j, script_dir)
+                    ret = self._handle_if(loop_body, j, script_dir,
+                                          base_row=body_base, total_rows=abs_total)
                     j = ret - 1
-                    if self._script_failed:
-                        abort_now = True        # 块内失败: 保持旧的「中止本层」语义
+                    if self._script_failed and getattr(state, 'STOP_ON_ERROR', True):
+                        abort_now = True        # 块内失败且全局要求停止时中止本层
                 elif cmd == "循环开始":
                     # 整个内层循环块由 _handle_loop 递归执行，跳转到块之后
-                    ret = self._handle_loop(loop_body, j, script_dir)
+                    ret = self._handle_loop(loop_body, j, script_dir,
+                                            base_row=body_base, total_rows=abs_total)
                     j = ret - 1
-                    if self._script_failed:
+                    if self._script_failed and getattr(state, 'STOP_ON_ERROR', True):
                         abort_now = True
                 else:
                     result = self.execute(body_row, script_dir)
@@ -1036,16 +1091,16 @@ class ExecutionEngine:
                         self._script_failed = True
                         # 循环体内只支持 停止/继续; 跨块跳转语义不明确 → 按停止处理
                         action, _tgt, note = failure_policy.should_stop_on_failure(
-                            body_row, loop_start + j, len(rows),
+                            body_row, body_base + j, abs_total,
                             getattr(state, 'STOP_ON_ERROR', True), None)
                         if note:
-                            log1("循环体第 {} 行: {}".format(loop_start + j + 1, note), "warning")
+                            log1("循环体第 {} 行: {}".format(body_base + j + 1, note), "warning")
                         if action == failure_policy.ACTION_CONTINUE:
                             abort_now = False
                         else:
                             if action == failure_policy.ACTION_JUMP:
                                 log1("循环体内不支持跳转策略（第 {} 行），按停止处理".format(
-                                    loop_start + j + 1), "warning")
+                                    body_base + j + 1), "warning")
                             abort_now = True
                 j += 1
 
@@ -1062,6 +1117,10 @@ class ExecutionEngine:
             if should_break:
                 break
         
+        if is_conditional and not state.quit2 and iteration_count >= CONDITIONAL_LOOP_LIMIT:
+            log1("条件循环达到安全上限 {} 次，判定为疑似死循环并终止".format(
+                CONDITIONAL_LOOP_LIMIT), "error")
+            self._script_failed = True
         log1("循环结束，共执行 {} 次".format(iteration_count))
         return loop_end_idx + 1
 
@@ -1130,7 +1189,7 @@ class ExecutionEngine:
         except Exception:
             pass
 
-    def _save_failure_context(self, rows, idx, row, result):
+    def _save_failure_context(self, rows, idx, row, result, base_row=0):
         """失败现场留存: 落盘 JSON(time/script/loop/row/cmd/args/code/message/attempts/vars/context/screenshot)。
 
         best-effort: 任何异常都被吞成 warning, **绝不** 改变执行结果 / 异常语义。
@@ -1220,7 +1279,7 @@ class ExecutionEngine:
             "run_id": rid,
             "script": script_name,
             "loop": loop_idx,
-            "row": idx + 1,
+            "row": base_row + idx + 1,
             "cmd": (cur or {}).get("cmd", ""),
             "args": (cur or {}).get("args", []),
             "code": getattr(result, "code", ""),
@@ -1275,6 +1334,17 @@ class ExecutionEngine:
             pass
         if whole:
             return row                      # 整条禁插值 (块结构 / 代码类命令)
+
+        # P0/F7: `输入` / `写入` / `模拟打字` 默认不做 ${} 插值。
+        # README 一直如此声明，但旧实现对全部命令都插值，导致密码、JSON、
+        # 模板里的 ${...} 被静默改写。需要旧行为的脚本在配置里打开
+        # interp_text_commands 即可。
+        try:
+            if (cmd in commands.TEXT_PAYLOAD_COMMANDS
+                    and not getattr(state, "INTERP_TEXT_COMMANDS", False)):
+                return row
+        except Exception:
+            pass
 
         # 快路径: 没有任何参数含 '{' 或 '$' 时不构造 ctx (绝大多数参数走这里)
         need = False
@@ -1405,7 +1475,11 @@ class ExecutionEngine:
         success = False
         last_error = ""
         attempts = 0
-        for attempt in range(self.retry + 1):
+        # P0/F8: 有副作用的命令（点击/输入/文件/进程/POST…）失败后不自动重试，
+        # 否则一次超时可能点 4 下、输 4 遍、提交 4 次；交给步骤级失败策略处置。
+        retryable = commands.should_retry(cv)
+        max_attempts = (self.retry + 1) if retryable else 1
+        for attempt in range(max_attempts):
             attempts = attempt + 1
             try:
                 handler_result = _invoke_handler(h, adapted_row, script_dir)
@@ -1420,13 +1494,15 @@ class ExecutionEngine:
                 raise
             except Exception as e:
                 last_error = str(e)
-                if attempt < self.retry:
+                if retryable and attempt < self.retry:
                     log1("命令 '{}' 失败 (尝试 {}/{}) — {} 秒后重试".format(
                         cv, attempt + 1, self.retry + 1, self.retry_interval), "warning")
                     if self.retry_interval > 0:
                         time.sleep(self.retry_interval)
                 else:
                     log1("命令 '{}' 最终失败: {}".format(cv, e), "error")
+        if not success and not retryable and attempts == 1:
+            log1("命令 '{}' 有副作用，未自动重试（{}）".format(cv, last_error), "warning")
 
         if not success:
             # Auto-screenshot on failure
@@ -1601,19 +1677,17 @@ class ExecutionEngine:
         """
         self._chk()
         img = "{}/{}.png".format(z, str(row[1].value))
-        confidence = row[2].value
-        if not isinstance(confidence, (int, float)) or confidence > 1.0:
+        confidence = to_float(row[2].value, 0.96)
+        if confidence is None or confidence < 0 or confidence > 1.0:
             confidence = 0.96
 
         region_tuple = None
         grayscale = True
         if region:
             region_tuple = (
-                _safe_get(row[3].value, 0, int), _safe_get(row[4].value, 0, int),
-                _safe_get(row[5].value, 800, int), _safe_get(row[6].value, 800, int))
-            grayscale = row[7].value
-            if not isinstance(grayscale, bool):
-                grayscale = True
+                to_int(row[3].value, 0), to_int(row[4].value, 0),
+                to_int(row[5].value, 800), to_int(row[6].value, 800))
+            grayscale = to_bool(row[7].value, True)
 
         max_attempts = max(1, int(float(state.IMAGE_TIMEOUT) / 0.5))  # 秒 → 尝试次数 (0.5s/次)
         for _ in range(max_attempts):
@@ -1655,23 +1729,21 @@ class ExecutionEngine:
     def _rclick(self, row, z):
         """区域点图 — 限定范围找图并点击"""
         button = "right" if str(row[8].value) == "右" else "left"
-        click_count = _safe_get(row[9].value, 1, int)
+        click_count = to_int(row[9].value, 1)
         self._image_search_loop(row, z, action="click", region=True,
                                 button=button, click_count=click_count)
 
     def _key(self, row, z):
         self._chk()
-        count = _safe_get(row[2].value, 1, int)
-        interval = row[3].value
-        if not isinstance(interval, float):
-            interval = 0.1
+        count = to_int(row[2].value, 1)
+        interval = to_float(row[3].value, 0.1)
         pa = get_pyautogui()
         pa.press(str(row[1].value), count, interval)
         log1("按下 {} 键 {} 次".format(row[1].value, count))
 
     def _scroll(self,row,z):
-        self._chk(); s=row[1].value
-        if not isinstance(s,int): s=-300
+        self._chk()
+        s = to_int(row[1].value, -300)
         pa = get_pyautogui()
         pa.scroll(s); log1("滚动鼠标{}".format(s))
 
@@ -1766,9 +1838,9 @@ class ExecutionEngine:
                 import random
                 wait_time = random.uniform(lo, hi)
             except (ValueError, IndexError):
-                wait_time = _safe_get(row[1].value, 1.0, float)
+                wait_time = to_float(row[1].value, 1.0)
         else:
-            wait_time = _safe_get(row[1].value, 1.0, float)
+            wait_time = to_float(row[1].value, 1.0)
         log1("等待{:.2f}秒......".format(wait_time))
         elapsed = 0.0
         while elapsed < wait_time:
@@ -1809,14 +1881,17 @@ class ExecutionEngine:
     def _coord(self, row, z):
         self._chk()
         button = "right" if str(row[3].value) == "右" else "left"
-        count = _safe_get(row[4].value, 1, int)
-        duration = row[5].value
-        if isinstance(duration, str):
-            duration = 0.1
+        count = to_int(row[4].value, 1)
+        duration = to_float(row[5].value, 0.1)
+        # P0/F1: Excel 数值单元格会归一成 "500.0"，必须宽松解析；
+        # 解析失败显式报错，不再让 ValueError 进重试循环。
+        x = to_int(row[1].value, None)
+        y = to_int(row[2].value, None)
+        if x is None or y is None:
+            log1("坐标命令参数错误: x={!r}, y={!r}（需要整数）".format(
+                row[1].value, row[2].value), "error")
+            return False
         pa = get_pyautogui()
-        # Convert coordinate values to integers to prevent file path errors
-        x = int(row[1].value) if row[1].value is not None else 0
-        y = int(row[2].value) if row[2].value is not None else 0
         pa.click(x, y, clicks=count, interval=0.2, duration=duration, button=button)
         log1("点击了{}次坐标{},{}".format(count, x, y))
 
@@ -1834,19 +1909,19 @@ class ExecutionEngine:
 
     def _hover(self, row, z):
         self._chk()
-        duration = _safe_get(row[3].value, 0.1, float)
-        x = _safe_get(row[1].value, 0, int)
-        y = _safe_get(row[2].value, 0, int)
+        duration = to_float(row[3].value, 0.1)
+        x = to_int(row[1].value, 0)
+        y = to_int(row[2].value, 0)
         pa = get_pyautogui()
         pa.moveTo(x, y, duration=duration)
         log1("鼠标移动到了{},{}位置".format(x, y))
 
     def _drag(self, row, z):
         self._chk()
-        duration = _safe_get(row[3].value, 0.1, float)
+        duration = to_float(row[3].value, 0.1)
         pa = get_pyautogui()
         current_pos = pa.position()
-        pa.dragTo(_safe_get(row[1].value, 0, int), _safe_get(row[2].value, 0, int),
+        pa.dragTo(to_int(row[1].value, 0), to_int(row[2].value, 0),
                   duration=duration)
         log1("从{}拖拽到了{},{}位置".format(current_pos, row[1].value, row[2].value))
 
@@ -1878,9 +1953,9 @@ class ExecutionEngine:
         self._chk()
         pa = get_pyautogui()
         current_pos = pa.position()
-        dx = _safe_get(row[1].value, 0, int)
-        dy = _safe_get(row[2].value, 0, int)
-        duration = _safe_get(row[3].value, 0.1, float)
+        dx = to_int(row[1].value, 0)
+        dy = to_int(row[2].value, 0)
+        duration = to_float(row[3].value, 0.1)
         pa.dragRel(dx, dy, duration=duration)
         log1("从{}相对移动{},{}".format(current_pos, dx, dy))
 
@@ -2125,7 +2200,7 @@ class ExecutionEngine:
         
         if not title_pattern:
             log1("错误: 未指定窗口标题", "error")
-            return
+            return False
         
         try:
             win32gui, win32con = get_win32gui()
@@ -2134,8 +2209,8 @@ class ExecutionEngine:
             hwnd = self._find_window_by_pattern(title_pattern)
             
             if hwnd == 0:
-                log1("警告: 未找到匹配的窗口 '{}'".format(title_pattern), "warning")
-                return
+                log1("未找到匹配的窗口: {}".format(title_pattern), "error")
+                return False
             
             # Bring window to foreground
             win32gui.SetForegroundWindow(hwnd)
@@ -2143,6 +2218,7 @@ class ExecutionEngine:
             
         except Exception as e:
             log1("激活窗口失败: {}".format(e), "error")
+            return False
 
     def _activate_window_by_title(self, title_pattern):
         """激活指定标题的窗口（简化接口，供 main_run 窗口绑定使用）。
@@ -2173,7 +2249,7 @@ class ExecutionEngine:
         
         if not title_pattern:
             log1("错误: 未指定窗口标题", "error")
-            return
+            return False
         
         try:
             win32gui, win32con = get_win32gui()
@@ -2181,8 +2257,8 @@ class ExecutionEngine:
             hwnd = self._find_window_by_pattern(title_pattern)
             
             if hwnd == 0:
-                log1("警告: 未找到匹配的窗口 '{}'".format(title_pattern), "warning")
-                return
+                log1("未找到匹配的窗口: {}".format(title_pattern), "error")
+                return False
             
             # Send WM_CLOSE message
             win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
@@ -2190,6 +2266,7 @@ class ExecutionEngine:
             
         except Exception as e:
             log1("关闭窗口失败: {}".format(e), "error")
+            return False
 
     def _minimize_window(self, row, z):
         """最小化指定窗口"""
@@ -2201,7 +2278,7 @@ class ExecutionEngine:
         
         if not title_pattern:
             log1("错误: 未指定窗口标题", "error")
-            return
+            return False
         
         try:
             win32gui, win32con = get_win32gui()
@@ -2209,8 +2286,8 @@ class ExecutionEngine:
             hwnd = self._find_window_by_pattern(title_pattern)
             
             if hwnd == 0:
-                log1("警告: 未找到匹配的窗口 '{}'".format(title_pattern), "warning")
-                return
+                log1("未找到匹配的窗口: {}".format(title_pattern), "error")
+                return False
             
             # Minimize window
             win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
@@ -2218,6 +2295,7 @@ class ExecutionEngine:
             
         except Exception as e:
             log1("最小化窗口失败: {}".format(e), "error")
+            return False
 
     def _maximize_window(self, row, z):
         """最大化指定窗口"""
@@ -2229,7 +2307,7 @@ class ExecutionEngine:
         
         if not title_pattern:
             log1("错误: 未指定窗口标题", "error")
-            return
+            return False
         
         try:
             win32gui, win32con = get_win32gui()
@@ -2237,8 +2315,8 @@ class ExecutionEngine:
             hwnd = self._find_window_by_pattern(title_pattern)
             
             if hwnd == 0:
-                log1("警告: 未找到匹配的窗口 '{}'".format(title_pattern), "warning")
-                return
+                log1("未找到匹配的窗口: {}".format(title_pattern), "error")
+                return False
             
             # Maximize window
             win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
@@ -2246,6 +2324,7 @@ class ExecutionEngine:
             
         except Exception as e:
             log1("最大化窗口失败: {}".format(e), "error")
+            return False
 
     def _get_window_position(self, row, z):
         """获取窗口位置并保存到变量"""
@@ -2265,7 +2344,7 @@ class ExecutionEngine:
         
         if not title_pattern:
             log1("错误: 未指定窗口标题", "error")
-            return
+            return False
         
         try:
             win32gui, win32con = get_win32gui()
@@ -2273,8 +2352,8 @@ class ExecutionEngine:
             hwnd = self._find_window_by_pattern(title_pattern)
             
             if hwnd == 0:
-                log1("警告: 未找到匹配的窗口 '{}'".format(title_pattern), "warning")
-                return
+                log1("未找到匹配的窗口: {}".format(title_pattern), "error")
+                return False
             
             # Get window position and size
             left, top, right, bottom = win32gui.GetWindowRect(hwnd)
@@ -2291,35 +2370,34 @@ class ExecutionEngine:
             
         except Exception as e:
             log1("获取窗口位置失败: {}".format(e), "error")
+            return False
 
     def _window_coord(self, row, z):
         """相对于窗口左上角的坐标点击（窗口移动后仍准确）"""
         self._chk()
         if hasattr(row, 'args'):
             title_pattern = row.args[0] if len(row.args) > 0 else ""
-            rel_x = int(row.args[1]) if len(row.args) > 1 and row.args[1] else 0
-            rel_y = int(row.args[2]) if len(row.args) > 2 and row.args[2] else 0
+            rel_x = to_int(row.args[1], 0) if len(row.args) > 1 else 0
+            rel_y = to_int(row.args[2], 0) if len(row.args) > 2 else 0
             lr = "right" if (len(row.args) > 3 and str(row.args[3]) == "右") else "left"
-            cs = int(row.args[4]) if len(row.args) > 4 and row.args[4] else 1
-            ys = float(row.args[5]) if len(row.args) > 5 and row.args[5] else 0.1
+            cs = to_int(row.args[4], 1) if len(row.args) > 4 else 1
+            ys = to_float(row.args[5], 0.1) if len(row.args) > 5 else 0.1
         else:
             title_pattern = str(row[1].value) if row[1].value else ""
-            rel_x = int(row[2].value) if row[2].value is not None else 0
-            rel_y = int(row[3].value) if row[3].value is not None else 0
+            rel_x = to_int(row[2].value, 0)
+            rel_y = to_int(row[3].value, 0)
             lr = "right" if str(row[4].value) == "右" else "left"
-            cs = _safe_get(row[5].value, 1, int)
-            ys = row[6].value if row[6].value else 0.1
-            if isinstance(ys, str):
-                ys = 0.1
+            cs = to_int(row[5].value, 1)
+            ys = to_float(row[6].value, 0.1)
         if not title_pattern:
             log1("错误: 未指定窗口标题", "error")
-            return
+            return False
         try:
             win32gui, win32con = get_win32gui()
             hwnd = self._find_window_by_pattern(title_pattern)
             if hwnd == 0:
-                log1("警告: 未找到匹配的窗口 '{}'".format(title_pattern), "warning")
-                return
+                log1("未找到匹配的窗口: {}".format(title_pattern), "error")
+                return False
             left, top, right, bottom = win32gui.GetWindowRect(hwnd)
             abs_x = left + rel_x
             abs_y = top + rel_y
@@ -2329,22 +2407,23 @@ class ExecutionEngine:
                 title_pattern, rel_x, rel_y, abs_x, abs_y))
         except Exception as e:
             log1("窗口坐标点击失败: {}".format(e), "error")
+            return False
 
     def _wait_for_window(self, row, z):
         """等待窗口出现或消失"""
         self._chk()
         if hasattr(row, 'args'):
             title_pattern = row.args[0] if len(row.args) > 0 else ""
-            timeout = float(row.args[1]) if len(row.args) > 1 and row.args[1] else 10.0
-            should_exist = row.args[2].lower() != "不存在" if len(row.args) > 2 and row.args[2] else True
+            timeout = to_float(row.args[1], 10.0) if len(row.args) > 1 else 10.0
+            should_exist = str(row.args[2]).lower() != "不存在" if len(row.args) > 2 and row.args[2] else True
         else:
             title_pattern = str(row[1].value) if row[1].value else ""
-            timeout = _safe_get(row[2].value, 10, float)
+            timeout = to_float(row[2].value, 10.0)
             should_exist = str(row[3].value).lower() != "不存在" if row[3].value else True
         
         if not title_pattern:
             log1("错误: 未指定窗口标题", "error")
-            return
+            return False
         
         start_time = time.time()
         found = False
@@ -2367,9 +2446,10 @@ class ExecutionEngine:
         
         # Timeout
         if should_exist:
-            log1("超时: 窗口 '{}' 未在 {}秒内出现".format(title_pattern, timeout), "warning")
+            log1("超时: 窗口 '{}' 未在 {}秒内出现".format(title_pattern, timeout), "error")
         else:
-            log1("超时: 窗口 '{}' 未在 {}秒内消失".format(title_pattern, timeout), "warning")
+            log1("超时: 窗口 '{}' 未在 {}秒内消失".format(title_pattern, timeout), "error")
+        return False
 
     def _set_variable(self, row, z):
         """设置变量值"""
@@ -2383,17 +2463,10 @@ class ExecutionEngine:
         
         if not var_name:
             log1("错误: 未指定变量名", "error")
-            return
+            return False
         
-        # Try to convert to number if possible
-        if isinstance(var_value, str):
-            try:
-                if '.' in var_value:
-                    var_value = float(var_value)
-                else:
-                    var_value = int(var_value)
-            except ValueError:
-                pass  # Keep as string
+        # P0/F1: 保留前导零/手机号/证件号的字符串语义，仅把明确的十进制标量转数值。
+        var_value = coerce_scalar(var_value)
         
         self.variables[var_name] = var_value
         log1("设置变量 {}: {}".format(var_name, var_value))
@@ -2413,6 +2486,7 @@ class ExecutionEngine:
             log1("读取剪贴板到变量 {}: {}字符".format(var_name, len(content)))
         except Exception as e:
             log1("读取剪贴板失败: {}".format(e), "error")
+            return False
 
     def _string_operation(self, row, z):
         """字符串处理操作"""
@@ -2430,7 +2504,7 @@ class ExecutionEngine:
         
         if not source_var or source_var not in self.variables:
             log1("错误: 源变量 '{}' 不存在".format(source_var), "error")
-            return
+            return False
         
         source_value = str(self.variables[source_var])
         result = source_value
@@ -2440,11 +2514,11 @@ class ExecutionEngine:
                 # Format: start:end or start
                 parts = param.split(":")
                 if len(parts) == 2:
-                    start = int(parts[0]) if parts[0] else 0
-                    end = int(parts[1]) if parts[1] else len(source_value)
+                    start = to_int(parts[0], 0) if parts[0] else 0
+                    end = to_int(parts[1], len(source_value)) if parts[1] else len(source_value)
                     result = source_value[start:end]
                 elif len(parts) == 1:
-                    start = int(parts[0])
+                    start = to_int(parts[0], 0)
                     result = source_value[start:]
             elif operation == "替换":
                 # Format: old_text:new_text
@@ -2458,14 +2532,15 @@ class ExecutionEngine:
             elif operation == "去空格":
                 result = source_value.strip()
             else:
-                log1("警告: 未知的字符串操作 '{}'".format(operation), "warning")
-                return
+                log1("未知的字符串操作 '{}'".format(operation), "error")
+                return False
             
             self.variables[target_var] = result
             log1("字符串处理结果: {}".format(result))
             
         except Exception as e:
             log1("字符串处理失败: {}".format(e), "error")
+            return False
 
     def _math_operation(self, row, z):
         """数学运算"""
@@ -2479,7 +2554,7 @@ class ExecutionEngine:
         
         if not expression:
             log1("错误: 未指定表达式", "error")
-            return
+            return False
         
         try:
             # Build variables dict from ${var} references and engine variables
@@ -2498,8 +2573,10 @@ class ExecutionEngine:
 
         except EvalError as e:
             log1("数学运算错误: {}".format(e), "error")
+            return False
         except Exception as e:
             log1("数学运算失败: {}".format(e), "error")
+            return False
 
     # ======================================================================
     # SECTION: OCR Commands (OCR文字识别命令)
@@ -2510,16 +2587,16 @@ class ExecutionEngine:
         self._chk()
         # Support both ScriptData and xlrd row
         if hasattr(row, 'args'):
-            left = _safe_get(row.args[0] if len(row.args) > 0 else None, 0, int)
-            top = _safe_get(row.args[1] if len(row.args) > 1 else None, 0, int)
-            width = _safe_get(row.args[2] if len(row.args) > 2 else None, 800, int)
-            height = _safe_get(row.args[3] if len(row.args) > 3 else None, 600, int)
+            left = to_int(row.args[0] if len(row.args) > 0 else None, 0)
+            top = to_int(row.args[1] if len(row.args) > 1 else None, 0)
+            width = to_int(row.args[2] if len(row.args) > 2 else None, 800)
+            height = to_int(row.args[3] if len(row.args) > 3 else None, 600)
             var_name = row.args[4] if len(row.args) > 4 and row.args[4] else "ocr_text"
         else:
-            left = _safe_get(row[1].value, 0, int)
-            top = _safe_get(row[2].value, 0, int)
-            width = _safe_get(row[3].value, 800, int)
-            height = _safe_get(row[4].value, 600, int)
+            left = to_int(row[1].value, 0)
+            top = to_int(row[2].value, 0)
+            width = to_int(row[3].value, 800)
+            height = to_int(row[4].value, 600)
             var_name = str(row[5].value) if row[5].value else "ocr_text"
 
         log1("OCR识别区域: ({},{},{},{}) -> 变量 '{}'".format(left, top, width, height, var_name))
@@ -2537,30 +2614,31 @@ class ExecutionEngine:
         except Exception as e:
             log1("OCR识别失败: {}".format(e), "error")
             self.variables[var_name] = ""
+            return False
 
     def _ocr_wait_text(self, row, z):
         """等待指定文字出现或消失"""
         self._chk()
         if hasattr(row, 'args'):
             target_text = row.args[0] if len(row.args) > 0 else ""
-            timeout = _safe_get(row.args[1] if len(row.args) > 1 else None, 10.0, float)
+            timeout = to_float(row.args[1] if len(row.args) > 1 else None, 10.0)
             should_exist = (str(row.args[2]).lower() != "不存在") if (len(row.args) > 2 and row.args[2]) else True
-            left = _safe_get(row.args[3] if len(row.args) > 3 else None, 0, int)
-            top = _safe_get(row.args[4] if len(row.args) > 4 else None, 0, int)
-            width = _safe_get(row.args[5] if len(row.args) > 5 else None, 800, int)
-            height = _safe_get(row.args[6] if len(row.args) > 6 else None, 600, int)
+            left = to_int(row.args[3] if len(row.args) > 3 else None, 0)
+            top = to_int(row.args[4] if len(row.args) > 4 else None, 0)
+            width = to_int(row.args[5] if len(row.args) > 5 else None, 800)
+            height = to_int(row.args[6] if len(row.args) > 6 else None, 600)
         else:
             target_text = str(row[1].value) if row[1].value else ""
-            timeout = _safe_get(row[2].value, 10, float)
+            timeout = to_float(row[2].value, 10.0)
             should_exist = str(row[3].value).lower() != "不存在" if row[3].value else True
-            left = _safe_get(row[4].value, 0, int)
-            top = _safe_get(row[5].value, 0, int)
-            width = _safe_get(row[6].value, 800, int)
-            height = _safe_get(row[7].value, 600, int)
+            left = to_int(row[4].value, 0)
+            top = to_int(row[5].value, 0)
+            width = to_int(row[6].value, 800)
+            height = to_int(row[7].value, 600)
 
         if not target_text:
             log1("错误: 未指定等待文字", "error")
-            return
+            return False
 
         region = (left, top, width, height) if (width > 0 and height > 0) else None
         log1("等待文字 '{}' {}...".format(target_text, "出现" if should_exist else "消失"))
@@ -2586,44 +2664,50 @@ class ExecutionEngine:
             time.sleep(0.5)
 
         status = "出现" if should_exist else "消失"
-        log1("超时: 文字 '{}' 未在 {}秒内{}".format(target_text, timeout, status), "warning")
+        log1("超时: 文字 '{}' 未在 {}秒内{}".format(target_text, timeout, status), "error")
+        return False
 
     def _ocr_click_text(self, row, z):
         """找到文字位置并点击"""
         self._chk()
         if hasattr(row, 'args'):
             target_text = row.args[0] if len(row.args) > 0 else ""
-            confidence = _safe_get(row.args[1] if len(row.args) > 1 else None, 0.7, float)
+            confidence = to_float(row.args[1] if len(row.args) > 1 else None, 0.7)
             button = "右" if (len(row.args) > 2 and str(row.args[2]) == "右") else "左"
-            left = _safe_get(row.args[3] if len(row.args) > 3 else None, 0, int)
-            top = _safe_get(row.args[4] if len(row.args) > 4 else None, 0, int)
-            width = _safe_get(row.args[5] if len(row.args) > 5 else None, 800, int)
-            height = _safe_get(row.args[6] if len(row.args) > 6 else None, 600, int)
+            left = to_int(row.args[3] if len(row.args) > 3 else None, 0)
+            top = to_int(row.args[4] if len(row.args) > 4 else None, 0)
+            width = to_int(row.args[5] if len(row.args) > 5 else None, 800)
+            height = to_int(row.args[6] if len(row.args) > 6 else None, 600)
         else:
             target_text = str(row[1].value) if row[1].value else ""
-            confidence = _safe_get(row[2].value, 0.7, float)
+            confidence = to_float(row[2].value, 0.7)
             button = "右" if str(row[3].value) == "右" else "左"
-            left = _safe_get(row[4].value, 0, int)
-            top = _safe_get(row[5].value, 0, int)
-            width = _safe_get(row[6].value, 800, int)
-            height = _safe_get(row[7].value, 600, int)
+            left = to_int(row[4].value, 0)
+            top = to_int(row[5].value, 0)
+            width = to_int(row[6].value, 800)
+            height = to_int(row[7].value, 600)
 
         if not target_text:
             log1("错误: 未指定点击文字", "error")
-            return
+            return False
 
         region = (left, top, width, height) if (width > 0 and height > 0) else None
         log1("查找并点击文字: '{}' (置信度: {})".format(target_text, confidence))
 
         from ocr_backend import ocr_find_text_position
-        pos = ocr_find_text_position(target_text, region, confidence)
+        try:
+            pos = ocr_find_text_position(target_text, region, confidence)
+        except Exception as e:
+            log1("查找文字失败: {}".format(e), "error")
+            return False
 
         if pos:
             pa = get_pyautogui()
             pa.click(pos[0], pos[1], button=button)
             log1("点击文字 '{}' 位置 ({}, {})".format(target_text, pos[0], pos[1]))
         else:
-            log1("未找到文字 '{}'".format(target_text), "warning")
+            log1("未找到文字 '{}'".format(target_text), "error")
+            return False
 
     def _find_window_by_pattern(self, pattern):
         """
