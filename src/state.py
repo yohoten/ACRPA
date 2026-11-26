@@ -651,6 +651,29 @@ def backup_task_library():
 #      启动即 AttributeError；"retry_max": "abc" 会让执行引擎 range() 抛错。
 _CONFIG_LOAD_ERRORS = []
 _CONFIG_SAVE_ERROR = ""
+_CONFIG_ERROR_SINK = None
+
+
+def set_config_error_sink(sink):
+    """注册配置错误日志回调（由 core.log 在导入时注入，避免 state→core.log 环）。"""
+    global _CONFIG_ERROR_SINK
+    _CONFIG_ERROR_SINK = sink
+
+
+def _emit_config_error(message, level="warning"):
+    """best-effort 转交日志；未注册回调时静默（错误仍可由 config_*_error() 读取）。"""
+    sink = _CONFIG_ERROR_SINK
+    if sink is None:
+        return
+    try:
+        sink(message, level)
+    except TypeError:
+        try:
+            sink(message)
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 def config_load_errors():
@@ -816,12 +839,9 @@ def load_config():
     prune_task_backups()
     _CONFIG_LOAD_ERRORS = errors
     if errors:
-        try:
-            from core.log import log1
-            for key, message in errors:
-                log1("配置项 {} 已回退默认值: {}".format(key, message), "warning")
-        except Exception:
-            pass
+        for key, message in errors:
+            _emit_config_error(
+                "配置项 {} 已回退默认值: {}".format(key, message), "warning")
     return errors
 
 
@@ -848,11 +868,7 @@ def save_config():
         atomic_save(CONFIG_PATH, _writer, backup=False)
     except Exception as e:
         _CONFIG_SAVE_ERROR = str(e)
-        try:
-            from core.log import log1
-            log1("配置保存失败（原文件保持不变）: {}".format(e), "error")
-        except Exception:
-            pass
+        _emit_config_error("配置保存失败（原文件保持不变）: {}".format(e), "error")
         return False
 
     # 空 api_key 不再主动删除凭据：凭据读取瞬时失败不应清掉用户已有密钥。

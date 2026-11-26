@@ -93,7 +93,7 @@ class _CapLog(object):
     def __init__(self):
         self.msgs = []
 
-    def put(self, msg, tag=None, caller_file="", caller_func="", level=0):
+    def put(self, msg, tag=None, caller_file="", caller_func="", level=0, run_id=""):
         self.msgs.append(str(msg))
 
     def text(self):

@@ -120,7 +120,7 @@ _RX_QUERY_KEY = re.compile(
     r"(?i)([?&;](?:key|token|secret|password|passwd|pwd|sig|signature|auth)=)"
     r"([^&\s\"'<>]+)")
 _RX_KV = re.compile(
-    r"(?i)((?:^|[\s,;{(])(?:access_token|refresh_token|api_key|apikey|api-key|"
+    r"(?i)((?:^|[\s,;{(])(?:access_token|refresh_token|token|auth|api_key|apikey|api-key|"
     r"secret|password|passwd|pwd|client_secret)\s*[=:]\s*)([^\s\"'<>,;)}\]]+)")
 _RX_HEADER = re.compile(
     r"(?i)\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)"

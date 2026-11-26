@@ -57,7 +57,7 @@ class _Sink(object):
     def __init__(self):
         self.items = []
 
-    def put(self, msg, tag=None, caller_file="", caller_func="", level=None):
+    def put(self, msg, tag=None, caller_file="", caller_func="", level=None, run_id=""):
         self.items.append({"msg": msg, "tag": tag, "level": level})
 
 

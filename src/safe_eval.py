@@ -6,7 +6,18 @@ no attribute access, no subscript, no comprehension, no import possible.
 """
 
 import ast
+import math
 import operator
+
+# ── Resource limits (P3/F12) ──────────────────────────────────────
+# AST 白名单解决了“能调用什么”，但没有解决“能算多大”：
+#   2 ** 200000 会先生成一个 6 万位的整数，再在 str()/日志处炸掉。
+# 这里对指数、移位、整数位数与字符串长度做硬上限，超限一律 EvalError。
+MAX_POW_EXPONENT = 1000
+MAX_RESULT_BITS = 100000
+MAX_TEXT_LEN = 1000000
+MAX_SHIFT = 100000
+MAX_NODES = 2000
 
 
 # ── Allowed binary operators ──
@@ -46,6 +57,27 @@ class EvalError(Exception):
     pass
 
 
+def _check_size(value):
+    """限制单个中间结果的规模，避免大整数/超长字符串拖垮进程。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value.bit_length() > MAX_RESULT_BITS:
+            raise EvalError("整数结果过大（>{} 位）".format(MAX_RESULT_BITS))
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise EvalError("浮点结果不是有限值")
+    elif isinstance(value, str):
+        if len(value) > MAX_TEXT_LEN:
+            raise EvalError("字符串结果过长（>{} 字符）".format(MAX_TEXT_LEN))
+    return value
+
+
+def _check_nodes(tree):
+    if sum(1 for _ in ast.walk(tree)) > MAX_NODES:
+        raise EvalError("表达式过于复杂（>{} 个节点）".format(MAX_NODES))
+
+
 def _eval_node(node, variables):
     """Recursively evaluate an allowed AST node."""
     # Python 3.8+ uses ast.Constant, older versions use ast.Num/ast.Str/ast.Bytes
@@ -77,7 +109,28 @@ def _eval_node(node, variables):
         op_type = type(node.op)
         if op_type not in _BINOPS:
             raise EvalError("不允许的运算符: {}".format(op_type.__name__))
-        return _BINOPS[op_type](left, right)
+        # 先做规模预判，避免 operator.pow/operator.mul 真的分配巨型对象。
+        if op_type is ast.Pow and isinstance(right, int) and not isinstance(right, bool):
+            if abs(right) > MAX_POW_EXPONENT:
+                raise EvalError("指数过大（上限 {}）".format(MAX_POW_EXPONENT))
+            if (isinstance(left, int) and not isinstance(left, bool)
+                    and abs(left) > 1 and right > 0):
+                if left.bit_length() * right > MAX_RESULT_BITS:
+                    raise EvalError("幂运算结果过大")
+        if op_type is ast.Mult:
+            if isinstance(left, str) and isinstance(right, int) and right > 0:
+                if len(left) * right > MAX_TEXT_LEN:
+                    raise EvalError("字符串重复结果过长")
+            if isinstance(right, str) and isinstance(left, int) and left > 0:
+                if len(right) * left > MAX_TEXT_LEN:
+                    raise EvalError("字符串重复结果过长")
+        if op_type is ast.LShift and isinstance(right, int) and right > MAX_SHIFT:
+            raise EvalError("移位位数过大（上限 {}）".format(MAX_SHIFT))
+        try:
+            result = _BINOPS[op_type](left, right)
+        except (ArithmeticError, MemoryError) as e:
+            raise EvalError("运算失败: {}".format(e))
+        return _check_size(result)
 
     if isinstance(node, ast.UnaryOp):
         operand = _eval_node(node.operand, variables)
@@ -133,6 +186,7 @@ def safe_eval_condition(expr, variables=None):
         tree = ast.parse(expr.strip(), mode="eval")
     except SyntaxError as e:
         raise EvalError("表达式语法错误: {}".format(e))
+    _check_nodes(tree)
     return bool(_eval_node(tree.body, variables))
 
 
@@ -155,6 +209,7 @@ def safe_eval_math(expr, variables=None):
         tree = ast.parse(expr.strip(), mode="eval")
     except SyntaxError as e:
         raise EvalError("表达式语法错误: {}".format(e))
+    _check_nodes(tree)
     result = _eval_node(tree.body, variables)
     if not isinstance(result, (int, float, bool)):
         raise EvalError("数学运算必须返回数值，而非 {}".format(type(result).__name__))

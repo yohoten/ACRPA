@@ -20,6 +20,7 @@
 """
 import ast
 import fnmatch
+import glob
 import os
 import sys
 
@@ -29,7 +30,21 @@ for _p in (ROOT, os.path.join(ROOT, "src")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-SPEC_PATH = os.path.join(ROOT, "ACRPA.spec")
+def _find_spec_path():
+    """定位 spec：优先 ``ACRPA.spec``，其次带版本号的 ``ACRPA*.spec``。
+
+    build.py 生成的是 ``{APP}.spec``（如 ``ACRPA v0.1.30.spec``），旧门禁
+    硬编码 ``ACRPA.spec``，导致 spec 明明存在却报“文件缺失”，101 项
+    hiddenimports 检查全部误报。
+    """
+    exact = os.path.join(ROOT, "ACRPA.spec")
+    if os.path.exists(exact):
+        return exact
+    candidates = sorted(glob.glob(os.path.join(ROOT, "ACRPA*.spec")))
+    return candidates[-1] if candidates else exact
+
+
+SPEC_PATH = _find_spec_path()
 BUILD_PATH = os.path.join(ROOT, "build.py")
 
 
@@ -103,7 +118,8 @@ def check(spec_path=SPEC_PATH, build_path=BUILD_PATH):
     modules = project_modules(build_path)
 
     if not hidden:
-        problems.append("ACRPA.spec 未解析出 hiddenimports（文件缺失或结构变化）")
+        problems.append("{} 未解析出 hiddenimports（文件缺失或结构变化）".format(
+            os.path.basename(spec_path)))
     if not modules:
         problems.append("build.py 未解析出 _PROJECT_MODULES")
 

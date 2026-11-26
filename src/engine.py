@@ -33,6 +33,14 @@ from safe_eval import safe_eval_condition, safe_eval_math, EvalError
 #   · FAILURE_CONTEXT_DIR 可覆盖落盘目录 (缺省 = CONFIG_PATH 同级 screenshots)。
 FAILURE_CONTEXT_ENABLED = True
 FAILURE_CONTEXT_DIR = None
+# P1/F16: 失败现场保留上限与脱敏长度（按 JSON 文件数计，超出删最旧）。
+FAILURE_CONTEXT_KEEP = 200
+FAILURE_CONTEXT_STRING_LIMIT = 2000
+_FAILURE_SENSITIVE_KEYS = frozenset((
+    "password", "passwd", "pwd", "token", "access_token", "refresh_token",
+    "secret", "client_secret", "api_key", "apikey", "authorization",
+    "cookie", "set-cookie", "credential", "credentials",
+))
 
 
 def failure_context_dir():
@@ -73,6 +81,79 @@ def scan_failure_contexts(d=None):
         items.append(data)
     items.sort(key=lambda it: str(it.get("time", "")), reverse=True)
     return items
+
+
+def prune_failure_contexts(keep=None, d=None):
+    """只保留最近 ``keep`` 个失败现场 JSON，返回删除数量（best-effort）。"""
+    try:
+        limit = FAILURE_CONTEXT_KEEP if keep is None else int(keep)
+    except (TypeError, ValueError):
+        limit = FAILURE_CONTEXT_KEEP
+    if limit <= 0:
+        return 0
+    d = d or failure_context_dir()
+    if not d or not os.path.isdir(d):
+        return 0
+    files = []
+    try:
+        for fn in os.listdir(d):
+            if fn.startswith("fail_context_") and fn.endswith(".json"):
+                fp = os.path.join(d, fn)
+                try:
+                    files.append((os.path.getmtime(fp), fp))
+                except OSError:
+                    pass
+    except OSError:
+        return 0
+    files.sort()
+    removed = 0
+    for _mtime, fp in files[:-limit]:
+        try:
+            os.remove(fp)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _sanitize_failure_value(value, depth=0):
+    """递归脱敏 + 截断：敏感键整体替换，字符串过 ``interp.redact``。"""
+    if depth > 8:
+        return "***"
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            key = str(k)
+            if key.strip().lower() in _FAILURE_SENSITIVE_KEYS:
+                out[key] = "***"
+            else:
+                out[key] = _sanitize_failure_value(v, depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        out = []
+        mask_next = False
+        for item in value:
+            if mask_next:
+                out.append("***")
+                mask_next = False
+                continue
+            if (isinstance(item, str)
+                    and item.strip().lower() in _FAILURE_SENSITIVE_KEYS):
+                out.append(item)
+                mask_next = True
+                continue
+            out.append(_sanitize_failure_value(item, depth + 1))
+        return out
+    if isinstance(value, str):
+        try:
+            from interp import redact as _redact
+            value = _redact(value)
+        except Exception:
+            pass
+        return value[:FAILURE_CONTEXT_STRING_LIMIT]
+    if isinstance(value, bytes):
+        return _sanitize_failure_value(value.decode("utf-8", "replace"), depth + 1)
+    return value
 
 # ── 可选能力门禁 (路线图 阶段二新增项①) ──
 # 执行前按 commands.requires(cmd) 检查对应能力 (见 src/capabilities.py):
@@ -1275,6 +1356,7 @@ class ExecutionEngine:
         #   time / script / loop / row(1-based) / cmd / args / code / message /
         #   attempts / vars / context(前后各 1 行) / screenshot(路径|null)
         payload = {
+            "schema": "failure_context/v1",
             "time": datetime.datetime.now().isoformat(timespec="seconds"),
             "run_id": rid,
             "script": script_name,
@@ -1289,6 +1371,11 @@ class ExecutionEngine:
             "context": {"prev": prev_row, "next": next_row},
             "screenshot": shot_path or None,
         }
+        # P1/F16: 失败现场可能含密码/token/Cookie，落盘前统一脱敏；
+        # 超长文本截断，避免单个 JSON 无限膨胀。
+        payload = _sanitize_failure_value(payload)
+        # schema 是结构标识，不能被 token 启发式误脱敏，放在脱敏后写回。
+        payload["schema"] = "failure_context/v1"
         try:
             text = _json.dumps(payload, ensure_ascii=False, indent=2)
         except Exception:
@@ -1304,6 +1391,10 @@ class ExecutionEngine:
 
         from core.fs import atomic_save
         atomic_save(fp, _writer, backup=False)
+        try:
+            prune_failure_contexts()
+        except Exception:
+            pass
         log1("失败现场已保存: {}".format(fp), "warning")
         return fp
 

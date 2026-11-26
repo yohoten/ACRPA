@@ -492,3 +492,12 @@ class ThreadSafeLog:
         self._buffer = []
         self._file_buffer = []
         self._last_flush = time.time()
+
+
+# P1/F9: 由 core.log 反向注入配置错误日志回调。
+# state.py 不直接 import core.log（core.log 顶层 import state，会形成环）；
+# 未导入 core.log 的纯逻辑测试仍可通过 config_load_errors()/config_save_error() 读取错误。
+try:
+    state.set_config_error_sink(lambda msg, level="warning": log1(msg, level))
+except Exception:
+    pass
